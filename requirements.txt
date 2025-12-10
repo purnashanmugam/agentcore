@@ -3,6 +3,7 @@ langgraph
 langsmith[otel]
 duckduckgo-search 
 langchain-community
+langchain-mcp-adapters
 opentelemetry-instrumentation-langchain
 starlette
 uvicorn
