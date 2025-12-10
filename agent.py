@@ -5,14 +5,20 @@ import logging
 import math
 import operator
 import os
-from typing import List
+from typing import List, Optional
 
+import boto3
+import httpx
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from bedrock_agentcore_starter_toolkit.operations.gateway import GatewayClient
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.exceptions import NoCredentialsError
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, tool
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.graph import MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from langchain_mcp_adapters.client import MultiServerMCPClient
 
 app = BedrockAgentCoreApp()
 logger = logging.getLogger(__name__)
@@ -21,7 +27,11 @@ DEFAULT_GATEWAY_URL = (
     "https://gateway-quick-start-a162dd-57gbp7wj9o.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
 )
 GATEWAY_SERVER_NAME = "agentcore_gateway"
-GATEWAY_URL = os.environ.get("AGENTCORE_MCP_GATEWAY_URL", DEFAULT_GATEWAY_URL)
+GATEWAY_REGION = os.environ.get("AGENTCORE_MCP_REGION") or os.environ.get("AWS_REGION") or "us-east-1"
+GATEWAY_ID = os.environ.get("AGENTCORE_MCP_GATEWAY_ID")
+CONFIGURED_GATEWAY_URL = os.environ.get("AGENTCORE_MCP_GATEWAY_URL")
+GATEWAY_AUTH_MODE = os.environ.get("AGENTCORE_MCP_AUTH_MODE", "IAM").upper()
+SIGV4_SERVICE_NAME = os.environ.get("AGENTCORE_MCP_SIGV4_SERVICE", "bedrock-agentcore")
 GATEWAY_BEARER_TOKEN = os.environ.get("AGENTCORE_MCP_GATEWAY_TOKEN")
 
 
@@ -37,23 +47,86 @@ def _run_async(coro):
             loop.close()
 
 
+def _resolve_gateway_url() -> Optional[str]:
+    """Resolve the gateway URL via env overrides or GatewayClient lookup."""
+    if CONFIGURED_GATEWAY_URL:
+        return CONFIGURED_GATEWAY_URL
+
+    if GATEWAY_ID:
+        try:
+            gateway_client = GatewayClient(region_name=GATEWAY_REGION)
+            gateway = gateway_client.client.get_gateway(gatewayIdentifier=GATEWAY_ID)
+            url = gateway.get("gatewayUrl")
+            if url:
+                logger.info("Resolved gateway URL from GatewayClient for %s", GATEWAY_ID)
+                return url
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to resolve gateway URL from GatewayClient: %s", exc)
+            return None
+
+    return DEFAULT_GATEWAY_URL
+
+
+GATEWAY_URL = _resolve_gateway_url()
+
+
+class SigV4HTTPXAuth(httpx.Auth):
+    """httpx.Auth adapter that applies AWS SigV4 signing."""
+
+    def __init__(
+        self,
+        service_name: str,
+        region_name: str,
+        session: Optional[boto3.Session] = None,
+    ):
+        self.service_name = service_name
+        self.region_name = region_name
+        self.session = session or boto3.Session(region_name=region_name)
+
+    def auth_flow(self, request: httpx.Request):
+        credentials = self.session.get_credentials()
+        if credentials is None:
+            raise NoCredentialsError()  # noqa: TRY301
+
+        frozen = credentials.get_frozen_credentials()
+        aws_request = AWSRequest(
+            method=request.method,
+            url=str(request.url),
+            data=request.content,
+            headers=dict(request.headers),
+        )
+        SigV4Auth(frozen, self.service_name, self.region_name).add_auth(aws_request)
+        request.headers.update(dict(aws_request.headers.items()))
+        yield request
+
+
 def _build_gateway_connection():
     """Build connection payload for the AgentCore MCP gateway."""
-    if not GATEWAY_URL:
+    gateway_url = GATEWAY_URL
+    if not gateway_url:
         return None
 
     headers = {"Content-Type": "application/json"}
-    if GATEWAY_BEARER_TOKEN:
+    connection = {
+        "transport": "streamable_http",
+        "url": gateway_url,
+        "headers": headers,
+    }
+
+    if GATEWAY_AUTH_MODE == "IAM":
+        connection["auth"] = SigV4HTTPXAuth(SIGV4_SERVICE_NAME, GATEWAY_REGION)
+    elif GATEWAY_BEARER_TOKEN:
         token = GATEWAY_BEARER_TOKEN.strip()
         if token and not token.lower().startswith("bearer "):
             token = f"Bearer {token}"
         headers["Authorization"] = token
+    else:
+        logger.warning(
+            "Gateway auth mode '%s' is not recognized; defaulting to unsigned HTTP calls.",
+            GATEWAY_AUTH_MODE,
+        )
 
-    return {
-        "transport": "streamable_http",
-        "url": GATEWAY_URL,
-        "headers": headers,
-    }
+    return connection
 
 
 def _load_gateway_tools() -> List[BaseTool]:
